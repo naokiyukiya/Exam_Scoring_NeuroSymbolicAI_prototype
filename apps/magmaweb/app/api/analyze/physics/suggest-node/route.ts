@@ -15,17 +15,28 @@ export const maxDuration = 60;
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
+    const customProblem = searchParams.get('problem');
 
-    // URLパラメータがなければデフォルトのサンプル問題でテストする
     const problemText =
-      searchParams.get('problem') ||
+      customProblem ||
       'なめらかな斜面上を、質量mの物体が静かに滑り落ちている。斜面の傾きはθである。';
     const targetQuestion = searchParams.get('target') || '物体の加速度a';
+
+    // カスタム問題が指定された場合は、固定の「斜面」条件やエラー文を混ぜない
+    const conditions = customProblem
+      ? (searchParams.get('conditions')?.split(',') ?? [])
+      : ['摩擦なし', '斜面の傾きθ'];
+
+    const errorLabel =
+      searchParams.get('error') ||
+      (customProblem
+        ? `${targetQuestion}を求めるための関係式が不足している`
+        : '斜面方向の加速度を求める式が不足している');
 
     const sampleInput: SuggestNodeInput = {
       problemInfo: {
         problemText,
-        conditions: ['摩擦なし', '斜面の傾きθ'],
+        conditions,
         targetQuestion,
       },
       verifiedDag: {
@@ -33,13 +44,12 @@ export async function GET(request: NextRequest) {
           {
             id: 'p1',
             type: 'proposition',
-            label: '質量mの物体に重力mgと垂直抗力Nがはたらく',
-            math_expr: 'W = m * g',
+            label: '問題文から初期条件を読み取った',
           },
           {
             id: 'inf1',
             type: 'inference',
-            label: '斜面方向の加速度を求める式が不足している',
+            label: errorLabel,
             verification_status: 'error',
           },
         ],
@@ -57,35 +67,6 @@ export async function GET(request: NextRequest) {
     console.error('[suggest-node GET error]:', err);
     return NextResponse.json(
       { error: '共通埋め込みのテスト実行に失敗しました', details: err?.message || String(err) },
-      { status: 500 }
-    );
-  }
-}
-
-// ==========================================
-// POST: 任意の「問題情報 + 検証済みDAG」を送ってテストする本番互換エンドポイント
-// ==========================================
-export async function POST(request: NextRequest) {
-  try {
-    const body = (await request.json()) as SuggestNodeInput;
-
-    if (!body?.problemInfo?.problemText || !body?.verifiedDag?.nodes) {
-      return NextResponse.json(
-        { error: 'problemInfo.problemText と verifiedDag.nodes が必要です' },
-        { status: 400 }
-      );
-    }
-
-    const result = await suggestAndAddTheoremNode(body);
-
-    return NextResponse.json({
-      mode: 'POST_CUSTOM_INPUT',
-      ...result,
-    });
-  } catch (err: any) {
-    console.error('[suggest-node POST error]:', err);
-    return NextResponse.json(
-      { error: '共通埋め込みの実行に失敗しました', details: err?.message || String(err) },
       { status: 500 }
     );
   }
