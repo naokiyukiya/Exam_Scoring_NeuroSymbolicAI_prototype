@@ -41,42 +41,70 @@ interface CachedTheoremVector {
   vector: number[];
 }
 
-// 定理ベクトルをメモリにキャッシュ（2回目以降の検索を高速化）
+// 定理ベクトルをメモリにキャッシュ
 let cachedTheoremVectors: CachedTheoremVector[] | null = null;
 
 // ==========================================
-// 2. physics.json の1定理を「埋め込み用テキスト」に変換
+// 2. 【改善②】JSON記号ノイズを消し、自然な日本語テキストに変換
 // ==========================================
 function formatTheoremForEmbedding(thm: any): string {
   const parts: string[] = [];
 
-  if (thm.name) parts.push(`定理名: ${thm.name}`);
-  if (thm.description) parts.push(`説明: ${thm.description}`);
+  if (thm.name) {
+    parts.push(`物理の法則・定理: ${thm.name}`);
+  }
+  if (thm.description) {
+    parts.push(`概要: ${thm.description}`);
+  }
 
-  // prompt_data の中身（変数の意味・入出力など）もテキスト化して精度を高める
   const pd = thm.prompt_data;
   if (pd) {
-    if (pd.type) parts.push(`種別: ${pd.type}`);
+    // 変数の日本語説明だけを抽出（記号ノイズを除去）
     if (pd.variables && typeof pd.variables === 'object') {
-      const varDesc = Object.entries(pd.variables)
-        .map(([k, v]) => `${k}(${v})`)
+      const varMeanings = Object.values(pd.variables)
+        .filter((v): v is string => typeof v === 'string')
         .join('、');
-      parts.push(`関係する物理量: ${varDesc}`);
+      if (varMeanings) {
+        parts.push(`扱う物理量: ${varMeanings}`);
+      }
     }
-    if (pd.inputs) parts.push(`入力: ${JSON.stringify(pd.inputs)}`);
-    if (pd.outputs) parts.push(`出力: ${JSON.stringify(pd.outputs)}`);
+
+    // 適用条件やトリガー文言があれば自然な日本語として追加
+    if (Array.isArray(pd.conditions) && pd.conditions.length > 0) {
+      parts.push(`適用条件: ${pd.conditions.join('、')}`);
+    } else if (typeof pd.condition === 'string') {
+      parts.push(`適用条件: ${pd.condition}`);
+    }
+
+    // 出力のキー名などから何が求まるかを補足（JSON記号は使わない）
+    if (pd.outputs && typeof pd.outputs === 'object') {
+      const outputKeys = Object.keys(pd.outputs).join('、');
+      if (outputKeys) {
+        parts.push(`導出できる項目: ${outputKeys}`);
+      }
+    }
   }
 
   return parts.join('\n');
 }
 
 // ==========================================
-// 3. ベクトル化 & コサイン類似度
+// 3. 【改善①】検索専用モード (taskType) を指定してベクトル化
 // ==========================================
-async function getEmbedding(text: string): Promise<number[]> {
+async function getEmbedding(
+  text: string,
+  taskType: 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY',
+  title?: string
+): Promise<number[]> {
+  const config: Record<string, any> = { taskType };
+  if (taskType === 'RETRIEVAL_DOCUMENT' && title) {
+    config.title = title;
+  }
+
   const response = await ai.models.embedContent({
     model: 'gemini-embedding-2',
     contents: text,
+    config,
   });
   return response.embeddings?.[0]?.values ?? [];
 }
@@ -94,7 +122,7 @@ function cosineSimilarity(vecA: number[], vecB: number[]): number {
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
-// physics.json の全定理をベクトル化してキャッシュする
+// physics.json の全定理を RETRIEVAL_DOCUMENT としてベクトル化＆キャッシュ
 async function getTheoremVectors(): Promise<CachedTheoremVector[]> {
   if (cachedTheoremVectors) return cachedTheoremVectors;
 
@@ -103,7 +131,7 @@ async function getTheoremVectors(): Promise<CachedTheoremVector[]> {
   cachedTheoremVectors = await Promise.all(
     theoremsList.map(async (thm) => {
       const embeddingText = formatTheoremForEmbedding(thm);
-      const vector = await getEmbedding(embeddingText);
+      const vector = await getEmbedding(embeddingText, 'RETRIEVAL_DOCUMENT', thm.name);
       return {
         id: thm.id,
         name: thm.name,
@@ -117,25 +145,29 @@ async function getTheoremVectors(): Promise<CachedTheoremVector[]> {
 }
 
 // ==========================================
-// 4. 問題情報 + 検証済みDAG → 検索クエリ生成
+// 4. 【改善③】検索クエリの重み付けを変更
+//    「不足している推論」と「求めたいもの」を最優先にし、既出の数式ノイズを除外
 // ==========================================
 function buildSearchQuery(input: SuggestNodeInput): string {
   const { problemInfo, verifiedDag } = input;
-
-  const existingProps = verifiedDag.nodes
-    .filter((n) => n.type === 'proposition')
-    .map((n) => n.math_expr || n.label);
 
   const errorSteps = verifiedDag.nodes
     .filter((n) => n.type === 'inference' && n.verification_status === 'error')
     .map((n) => n.label);
 
   return [
-    `【問題文】${problemInfo.problemText}`,
-    problemInfo.conditions?.length ? `【条件】${problemInfo.conditions.join('、')}` : '',
-    problemInfo.targetQuestion ? `【求めたいもの】${problemInfo.targetQuestion}` : '',
-    existingProps.length ? `【現在のDAGの式・命題】${existingProps.join(' / ')}` : '',
-    errorSteps.length ? `【検証で不足・誤りとなった箇所】${errorSteps.join(' / ')}` : '',
+    // 最優先: 今まさに不足しているステップと求めたい物理量
+    errorSteps.length
+      ? `次に適用すべき物理法則の課題: ${errorSteps.join('、')}`
+      : '',
+    problemInfo.targetQuestion
+      ? `最終的に求めたい物理量: ${problemInfo.targetQuestion}`
+      : '',
+    // 補足: 問題文の物理的状況と条件
+    `問題の状況: ${problemInfo.problemText}`,
+    problemInfo.conditions?.length
+      ? `条件: ${problemInfo.conditions.join('、')}`
+      : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -152,8 +184,10 @@ export async function suggestAndAddTheoremNode(input: SuggestNodeInput) {
   );
 
   const queryText = buildSearchQuery(input);
+
+  // クエリ側は RETRIEVAL_QUERY としてベクトル化
   const [queryVector, theoremVectors] = await Promise.all([
-    getEmbedding(queryText),
+    getEmbedding(queryText, 'RETRIEVAL_QUERY'),
     getTheoremVectors(),
   ]);
 
@@ -171,7 +205,7 @@ export async function suggestAndAddTheoremNode(input: SuggestNodeInput) {
   if (!selected) {
     return {
       addedNode: null,
-      ranking: ranked.slice(0, 5), // 上位5件を返す
+      ranking: ranked.slice(0, 5),
       updatedDag: verifiedDag,
       queryUsed: queryText,
     };
@@ -197,7 +231,7 @@ export async function suggestAndAddTheoremNode(input: SuggestNodeInput) {
   return {
     addedNode: newNode,
     selectedTheorem: selected,
-    ranking: ranked.slice(0, 5), // 上位5件を確認用に返す
+    ranking: ranked.slice(0, 5),
     updatedDag: {
       nodes: updatedNodes,
       edges: updatedEdges,
